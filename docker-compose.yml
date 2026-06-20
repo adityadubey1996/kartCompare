@@ -1,0 +1,76 @@
+# KartCompare — dedicated Steel Browser + (optional) API.
+#
+# This Steel instance is ISOLATED from any other Steel you run (e.g. the Steel
+# Browser Workbench, which owns 3000/9222/9223). KartCompare uses its own
+# container name and its own unique port block, bound to 127.0.0.1 so nothing
+# else on the network can reach it:
+#
+#   3010  ← Steel API / UI / live viewer   (optional, debugging only)
+#   9422  ← Chrome DevTools Protocol (CDP)
+#   9423  ← CDP redirect port  ◄── the backend connects here (rewrites WS URLs)
+#
+# Dev (matches the proven workflow): run Steel here in Docker, backend on host.
+#   docker compose up -d steel
+#   uvicorn backend.main:app --reload --port 8011   # connects to 127.0.0.1:9423
+#
+# Full container deploy (Linux): see the `api` service under the `full` profile.
+
+services:
+  steel:
+    image: ghcr.io/steel-dev/steel-browser:latest
+    container_name: kartcompare-steel
+    ports:
+      # KartCompare's whole footprint lives in the 3010 / 942x block, bound to
+      # 127.0.0.1 — distinct from a default Steel (3000 / 9222 / 9223). The API
+      # port is moved off 3000 entirely (PORT=3010 below). The two CDP listeners
+      # are fixed inside the image (Chrome's raw debug port is hardcoded to 9222,
+      # the proxy to 9223), so we can only remap them on the HOST side → 9422/9423.
+      - "127.0.0.1:3010:3010"   # Steel API / UI  (PORT=3010, no 3000 anywhere)
+      - "127.0.0.1:9422:9222"   # raw CDP
+      - "127.0.0.1:9423:9223"   # CDP proxy — backend connects here
+    environment:
+      # Move the API server off 3000 so there's zero ambiguity vs another Steel.
+      - PORT=3010
+      - HOST=0.0.0.0
+      # Steel hands back WebSocket URLs without a port; CDP_DOMAIN forces the host
+      # so our client-side patch (connect_steel) lands the WS on 9423 — our Steel.
+      - CDP_DOMAIN=127.0.0.1:9423
+      # Stealth helps the scrapers slip past bot detection on the platforms.
+      - STEEL_STEALTH_MODE=true
+      - STEEL_PERSISTENT_SESSIONS=true
+      - NODE_ENV=production
+    shm_size: "2gb"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:3010/v1/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Optional: run the FastAPI backend in a container too (Linux servers).
+  # On macOS the proven setup is Steel-in-Docker + backend-on-host, so this is
+  # gated behind a profile and not started by a plain `docker compose up`.
+  #   docker compose --profile full up
+  # For all-in-container networking, the backend reaches Steel by service name.
+  api:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kartcompare-api
+    ports:
+      - "8011:8011"
+    environment:
+      # In-network: reach Steel by service name on its INTERNAL container port
+      # (9223, the CDP proxy). connect_steel() rewrites the port-less WS URL to
+      # this host:port client-side, so no CDP_DOMAIN juggling is needed here.
+      - CDP_URL=http://steel:9223
+      - DATABASE_URL=sqlite+aiosqlite:///./kartcompare.db
+      - HOST=0.0.0.0
+      - PORT=8011
+    command: ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8011"]
+    depends_on:
+      steel:
+        condition: service_healthy
+    restart: unless-stopped
