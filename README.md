@@ -1,84 +1,103 @@
 # KartCompare
 
-Paste a Blinkit **share-cart** link + your location → see the same cart priced
-across **Blinkit, Zepto, Swiggy Instamart & BigBasket**, per item and total.
+Compare your Blinkit cart across **Blinkit, Zepto, Swiggy Instamart & BigBasket** — per item and in total.
+
+Paste a Blinkit share-cart link, share your location, and KartCompare finds the same (or closest matching) products on each platform so you can see where your basket is cheapest.
+
+## How it works
+
+1. You paste a Blinkit **share-cart** link and allow location access.
+2. KartCompare reads the items in your Blinkit cart.
+3. It searches each platform for matching products near you.
+4. You get a side-by-side breakdown — price per item, cart total, and estimated savings.
+
+Live progress streams over WebSocket while the comparison runs. Items without a confident match are marked **"No confident match"** and left out of totals rather than guessed.
 
 ```
-Browser (React/Vite)  ──►  FastAPI  ──►  asyncio queue  ──►  Steel Browser scrapers
-      ▲  consent gate         │  guest cookie + IP + geo + consent (DPDP)
-      └── live WS progress     ▼
-                            SQLite / Postgres  (every request logged)
+React frontend  ──►  FastAPI backend  ──►  platform scrapers (Blinkit, Zepto, Swiggy, BigBasket)
+       ▲                      │
+       └── WebSocket progress ┘
 ```
 
 ## Stack
-- **Frontend** — Vite + React + TypeScript (`frontend/`). Premium dark UI, real
-  geolocation, live WebSocket progress, mobile card layout, consent gate.
-- **Backend** — FastAPI (`backend/`): job queue, 4 platform scrapers, guest
-  middleware, consent + legal routers, request logging.
-- **DB** — SQLAlchemy 2.0 async + Alembic. SQLite by default, Postgres in prod.
-- **Scraping** — Steel Browser (headless Chrome) over CDP at `127.0.0.1:9423`.
 
-## Run it (development)
+| Layer | Tech |
+|---|---|
+| Frontend | Vite + React + TypeScript |
+| Backend | FastAPI, asyncio job queue, Playwright scrapers |
+| Infra | Docker Compose for local dev |
 
-**1. Steel Browser** (needed only for live scraping)
+## Quick start
+
+**1. Browser service** (needed for live price lookups)
+
 ```bash
-docker compose up -d steel     # KartCompare-only Steel; CDP redirect on :9423
+docker compose up -d
 ```
 
 **2. Backend**
+
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 playwright install chromium
-alembic upgrade head           # or just run — init_db() auto-creates tables in dev
+cp .env.example .env
 uvicorn backend.main:app --reload --port 8000
 ```
 
 **3. Frontend**
+
 ```bash
 cd frontend
 npm install
-npm run dev                    # http://localhost:5173  (proxies /api + /ws → :8000)
+npm run dev                    # http://localhost:5173
 ```
-> Point the proxy elsewhere with `BACKEND_URL=http://127.0.0.1:8011 npm run dev`.
 
-## Run it (production, single origin)
+Open **http://localhost:5173**, paste a Blinkit share link, allow location, and hit compare.
+
+> Different backend port: `BACKEND_URL=http://127.0.0.1:8011 npm run dev`
+
+## Production
+
+Build the frontend and serve everything from FastAPI on one port:
+
 ```bash
-cd frontend && npm run build   # emits frontend/dist
-uvicorn backend.main:app --port 8000
+cd frontend && npm run build
+uvicorn backend.main:app --host 0.0.0.0 --port 8000
 ```
-FastAPI serves `frontend/dist` at `/` — same origin as the API, so the signed
-`kc_guest` cookie and WebSocket work without CORS gymnastics.
+
+Or run the full stack in Docker:
+
+```bash
+cd frontend && npm run build && cd ..
+docker compose --profile full up -d --build   # API on :8011
+```
 
 ## API
+
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/compare` | `{share_url, lat, lon}` → `{job_id}` (403 if no consent) |
-| `GET`  | `/api/jobs/{id}` | poll job status + result |
-| `WS`   | `/ws/jobs/{id}` | live progress stream |
-| `GET`/`POST` | `/api/consent` | read / record consent (DPDP gate) |
-| `GET`  | `/api/legal/{terms,privacy,versions}` | legal docs |
+| `POST` | `/api/compare` | Submit `{share_url, lat, lon}` → `{job_id}` |
+| `GET` | `/api/jobs/{id}` | Poll job status + result |
+| `WS` | `/ws/jobs/{id}` | Live progress stream |
+| `GET`/`POST` | `/api/consent` | Consent status |
+| `GET` | `/api/legal/{terms,privacy,versions}` | Terms & privacy |
 
-## What gets logged per request
-Guest id (signed cookie), latitude/longitude, IP (raw + anonymised), user-agent,
-share URL, and the comparison result — see `backend/db/models.py`. Retention,
-purpose and rights are documented in `legal/PRIVACY_POLICY.md`.
+## Environment
 
-> ⚠️ The legal docs are **templates** — have an Indian lawyer review before public
-> launch. See `legal/LEGAL_RISK_REGISTER.md` for the real exposures (scraping &
-> DPDP) that code alone can't resolve.
+Copy `.env.example` → `.env`. Key variables:
 
-## Tests & validation
+| Variable | Purpose |
+|---|---|
+| `SECRET_KEY` | Cookie signing secret — change in production |
+| `COOKIE_SECURE` | Set `true` behind HTTPS |
+| `TRUST_PROXY` | Enable when behind a reverse proxy |
+| `CORS_ORIGINS` | Comma-separated allowed origins |
+
+## Tests
+
 ```bash
-python3 -m pytest backend/tests        # matcher unit tests (multipack/variant guards)
+python3 -m pytest backend/tests
 ```
-The matcher rejects wrong-pack matches (e.g. a single 70 ml unit can't stand in
-for a `5 x 70 ml` cart line). On a live compare, watch the logs for:
-- `"<platform> '<query>' → N products"` — N should be non-zero for in-area items
-- `"<platform> '<query>': search API never responded"` — a missed/blocked search
-A cell with no equivalent pack shows **"No confident match"** (status `uncertain`)
-and is excluded from the cart total + savings rather than faked.
 
-## Env (`.env`)
-`DATABASE_URL`, `SECRET_KEY` (signs the guest cookie — change in prod),
-`COOKIE_SECURE`, `TRUST_PROXY`, `CDP_URL`, `CORS_ORIGINS`. See `.env.example`.
+The matcher rejects wrong-pack matches (e.g. a single 70 ml unit won't match a `5 x 70 ml` cart line).
